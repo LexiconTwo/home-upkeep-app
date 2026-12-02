@@ -753,3 +753,10 @@ function prettyDate_(iso, tz) {
   const p = iso.split('-').map(Number);
   return Utilities.formatDate(new Date(Date.UTC(p[0], p[1] - 1, p[2], 12)), 'UTC', 'dd/MM');
 }
+
+// Pede de uma vez todas as permissões do appsscript.json (o Google às vezes concede só uma parte).
+// Rode pelo editor se aparecer erro de permissão.
+function authorizeAll() {
+  ScriptApp.requireAllScopes(ScriptApp.AuthMode.FULL);
+  Logger.log('Todas as permissões concedidas.');
+}
