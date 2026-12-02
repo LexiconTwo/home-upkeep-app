@@ -513,12 +513,15 @@ function getHistory(id) {
 
 function runDailyAlerts() { sendAlerts_(false); }   // chamado pelo gatilho diário
 function sendSummaryNow() { sendAlerts_(true); }    // item de menu, para teste
+// Teste só para o primeiro e-mail de alert_emails (não incomoda o resto da lista).
+function sendTestEmailToFirst() { sendAlerts_(true, true); }
 
-function sendAlerts_(forceSummary) {
+function sendAlerts_(forceSummary, onlyFirstRecipient) {
   const ss = openSS_();
   const s = getSettings_(ss);
   const to = String(s.alert_emails || '').split(',').map(x => x.trim()).filter(Boolean);
   if (!to.length) { Logger.log('Nenhum e-mail em alert_emails na aba Settings.'); return; }
+  if (onlyFirstRecipient) to.splice(1);
 
   const tz = ss.getSpreadsheetTimeZone();
   const tasks = readTasks_(ss).filter(t => t.active && t.nextDue).sort((a, b) => a.daysUntil - b.daysUntil);
@@ -549,41 +552,107 @@ function sendAlerts_(forceSummary) {
     if (!sections.length) return;
   }
 
-  const count = sections.reduce((n, sec) => n + sec[1].length, 0);
-  const subject = isSummary
-    ? (count ? 'Manutenção da casa nesta semana: ' + count + ' tarefa' + (count === 1 ? '' : 's') : 'Manutenção da casa: nada pendente esta semana')
-    : 'Manutenção da casa: ' + sections.map(sec => sec[1].length + ' ' + sec[0].toLowerCase()).join(', ');
-
+  const url = s.app_url || safeUrl_();
   MailApp.sendEmail({
     to: to.join(','),
-    subject: subject,
-    name: 'Manutenção da Casa',
-    htmlBody: emailHtml_(sections, s.app_url || safeUrl_(), tz),
+    subject: emailSubject_(sections, isSummary),
+    name: 'Home Upkeep',
+    htmlBody: emailHtml_(sections, url, tz, isSummary, windowDays),
   });
 }
 
-function emailHtml_(sections, url, tz) {
-  const esc = v => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const label = t => t.daysUntil < 0 ? 'atrasada há ' + (-t.daysUntil) + 'd'
-    : t.daysUntil === 0 ? 'hoje' : 'em ' + t.daysUntil + 'd · ' + prettyDate_(t.nextDue, tz);
-  let html = '<div style="font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#1c1c1a;max-width:560px">';
-  if (!sections.length) html += '<p>Nada pendente no momento. 👍</p>';
-  sections.forEach(sec => {
-    html += '<h3 style="margin:20px 0 6px;font-size:15px">' + esc(sec[0]) + '</h3>' +
-      '<table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse">';
-    sec[1].forEach(t => {
-      html += '<tr><td style="padding:8px 0;border-bottom:1px solid #eee">' + esc(t.task) +
-        (t.who === 'Pro' ? ' <span style="color:#6d6b64;font-size:12px">(Pro)</span>' : '') +
-        '</td><td style="padding:8px 0;border-bottom:1px solid #eee;text-align:right;color:#6d6b64;white-space:nowrap">' +
-        esc(label(t)) + '</td></tr>';
-    });
-    html += '</table>';
-  });
-  if (url) {
-    html += '<p style="margin-top:24px"><a href="' + esc(url) + '" style="background:#2e6b5b;color:#fff;' +
-      'text-decoration:none;padding:10px 16px;border-radius:8px;display:inline-block">Abrir Manutenção da Casa</a></p>';
+function plural_(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+
+// Assunto curto e humano, com o nome da tarefa quando é uma só.
+function emailSubject_(sections, isSummary) {
+  return 'Home Upkeep: ' + emailSubjectText_(sections, isSummary);
+}
+
+function emailSubjectText_(sections, isSummary) {
+  const count = sections.reduce((n, sec) => n + sec[1].length, 0);
+  if (isSummary) return count ? plural_(count, 'tarefa', 'tarefas') + ' na sua semana' : 'tudo em dia esta semana';
+  const get = name => (sections.find(sec => sec[0] === name) || [null, []])[1];
+  const today = get('Vencem hoje'), late = get('Ainda atrasadas'), book = get('Hora de contratar um profissional');
+  if (count === 1) {
+    if (today.length) return today[0].task + ' vence hoje';
+    if (late.length) return late[0].task + ' ainda está atrasada';
+    return 'hora de agendar ' + book[0].task;
   }
-  return html + '</div>';
+  const parts = [];
+  if (today.length) parts.push(plural_(today.length, 'tarefa vence hoje', 'tarefas vencem hoje'));
+  if (late.length) parts.push(plural_(late.length, 'atrasada', 'atrasadas'));
+  if (book.length) parts.push(plural_(book.length, 'para agendar', 'para agendar'));
+  return parts.join(' · ');
+}
+
+// Visual do e-mail: cabeçalho com o ícone do app, uma frase de contexto, cartões por tarefa e rodapé
+// explicando de onde vem o e-mail. Tudo com estilos inline e tabelas (é o que os apps de e-mail entendem).
+function emailHtml_(sections, url, tz, isSummary, windowDays) {
+  const esc = v => String(v == null ? '' : v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const base = String(url || '').replace(/[^/]*$/, ''); // pasta do app no GitHub Pages
+  const icon = base ? base + 'icon-192.png' : '';
+  const colors = {
+    'Atrasadas': ['#b23b2a', '#fbe8e3'], 'Ainda atrasadas': ['#b23b2a', '#fbe8e3'],
+    'Vencem hoje': ['#94600c', '#fcefd9'],
+    'Hora de contratar um profissional': ['#4a4790', '#ebeaf6'],
+  };
+  const units = { days: ['Diária', 'dias'], weeks: ['Semanal', 'semanas'], months: ['Mensal', 'meses'], years: ['Anual', 'anos'] };
+  const freq = t => { const u = units[t.unit] || ['', t.unit]; return t.every === 1 ? u[0] : 'A cada ' + t.every + ' ' + u[1]; };
+  const when = t => t.daysUntil < 0 ? 'Atrasada há ' + plural_(-t.daysUntil, 'dia', 'dias')
+    : t.daysUntil === 0 ? 'Vence hoje' : t.daysUntil === 1 ? 'Vence amanhã · ' + prettyDate_(t.nextDue, tz)
+    : 'Vence em ' + t.daysUntil + ' dias · ' + prettyDate_(t.nextDue, tz);
+  const firstLine = n => { const l = String(n || '').split('\n')[0].trim(); return l.length > 110 ? l.slice(0, 107) + '…' : l; };
+  const count = sections.reduce((n, sec) => n + sec[1].length, 0);
+
+  let intro;
+  if (isSummary) intro = count ? 'Bom dia! Aqui está o resumo da semana da manutenção da casa.'
+    : 'Bom dia! Tudo em dia: nenhuma tarefa vence nos próximos ' + windowDays + ' dias.';
+  else intro = count === 1 ? 'Bom dia! Uma tarefa da casa precisa da sua atenção hoje.'
+    : 'Bom dia! ' + plural_(count, 'tarefa da casa precisa', 'tarefas da casa precisam') + ' da sua atenção hoje.';
+
+  let body = '';
+  sections.forEach(sec => {
+    const c = colors[sec[0]] || ['#2e6b5b', '#e2efea'];
+    body += '<tr><td style="padding:22px 0 8px;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:' + c[0] + '">' +
+      esc(sec[0]) + ' · ' + sec[1].length + '</td></tr>';
+    sec[1].forEach(t => {
+      const meta = [freq(t), t.category, t.who].filter(Boolean).map(esc).join(' · ');
+      const last = t.lastDone ? 'Feita pela última vez em ' + prettyDate_(t.lastDone, tz) : '';
+      const note = firstLine(t.notes);
+      body += '<tr><td style="padding:0 0 10px">' +
+        '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background:#ffffff;border:1px solid #e3dfd5;border-left:4px solid ' + c[0] + ';border-radius:12px">' +
+        '<tr><td style="padding:14px 16px">' +
+        '<div style="font-size:16px;font-weight:600;color:#1c1c1a;line-height:1.35">' + esc(t.task) + '</div>' +
+        '<div style="font-size:13px;color:#6d6b64;margin-top:3px">' + meta + '</div>' +
+        '<div style="margin-top:9px"><span style="display:inline-block;font-size:12px;font-weight:600;color:' + c[0] + ';background:' + c[1] + ';padding:3px 9px;border-radius:999px">' + esc(when(t)) + '</span>' +
+        (last ? '<span style="font-size:12px;color:#6d6b64;margin-left:8px">' + esc(last) + '</span>' : '') + '</div>' +
+        (note ? '<div style="font-size:13px;color:#6d6b64;margin-top:9px;line-height:1.45">' + esc(note) + '</div>' : '') +
+        '</td></tr></table></td></tr>';
+    });
+  });
+  if (!count) body = '<tr><td style="padding:18px 0;font-size:15px;color:#6d6b64">Pode relaxar. Quando algo estiver chegando perto, você recebe um aviso aqui e no celular.</td></tr>';
+
+  const button = url ? '<tr><td style="padding:16px 0 4px"><a href="' + esc(url) + '" style="display:inline-block;background:#2e6b5b;color:#ffffff;' +
+    'text-decoration:none;font-size:15px;font-weight:600;padding:12px 22px;border-radius:10px">Abrir o Home Upkeep</a></td></tr>' : '';
+  const tip = count ? '<tr><td style="padding:10px 0 0;font-size:13px;color:#6d6b64;line-height:1.5">Já fez? Marque como feita no app e o próximo vencimento é calculado a partir de hoje. ' +
+    'Não vai dar agora? Abra a tarefa e use <b>Adiar</b>.</td></tr>' : '';
+
+  return '<!DOCTYPE html><html lang="pt-BR"><body style="margin:0;padding:0;background:#f5f3ee">' +
+    '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background:#f5f3ee"><tr><td align="center" style="padding:24px 12px">' +
+    '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:560px;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Arial,sans-serif;color:#1c1c1a">' +
+    // cabeçalho
+    '<tr><td style="padding:0 0 18px"><table role="presentation" cellpadding="0" cellspacing="0"><tr>' +
+    (icon ? '<td style="padding-right:12px;vertical-align:middle"><img src="' + esc(icon) + '" width="44" height="44" alt="" style="display:block;border-radius:11px"></td>' : '') +
+    '<td style="vertical-align:middle"><div style="font-size:18px;font-weight:700;color:#1c1c1a">Home Upkeep</div>' +
+    '<div style="font-size:13px;color:#6d6b64">' + (isSummary ? 'Resumo semanal da manutenção da casa' : 'Lembrete da manutenção da casa') + '</div></td>' +
+    '</tr></table></td></tr>' +
+    '<tr><td style="font-size:16px;line-height:1.5;color:#1c1c1a;padding:0 0 4px">' + esc(intro) + '</td></tr>' +
+    body + button + tip +
+    // rodapé
+    '<tr><td style="padding:28px 0 0;border-top:1px solid #e3dfd5;font-size:12px;color:#8a877f;line-height:1.5">' +
+    '<div style="padding-top:14px">Você recebe este e-mail porque está na lista de alertas do Home Upkeep, o app de manutenção da casa. ' +
+    'Para mudar o horário ou quem recebe, edite a aba Settings da planilha.</div></td></tr>' +
+    '</table></td></tr></table></body></html>';
 }
 
 function safeUrl_() {
